@@ -9,6 +9,11 @@
 #   4. threads(N) == mpi(N) BIT-FOR-BIT (identical promoted-header set) -- the
 #      core cross-backend invariant, checked only when both are buildable
 #   5. serial admit/reject counts are deterministic (golden regression)
+#   6. --version prints the version and exits 0
+#   7. --output writes one file equal to the per-rank files, concatenated
+#   8. --no-month-partition collapses the same sequence across months
+#   9. --dedup drops exact duplicates and promotes the same set
+#  10. --emit-by-record keeps whole headers and emits a shared header once
 #
 # MPI is optional: if mpicc/mpirun are absent, the MPI lane is SKIPPED (not failed)
 # so the suite still runs on a laptop with just a C compiler.
@@ -97,6 +102,77 @@ GOLD_ADM=594 GOLD_REJ=6
                                || bad "serial admitted ${adm:-?} != golden $GOLD_ADM"
 [ "${rej:-0}" = "$GOLD_REJ" ] && ok "serial removed == $GOLD_REJ (golden)" \
                                || bad "serial removed ${rej:-?} != golden $GOLD_REJ"
+
+GATE="--min-len 200 --max-n-frac 0.5"   # admission off, so only novelty decides
+
+echo "== 6. --version =="
+v=$("$WORK/serial" --version 2>&1); rc=$?
+if [ "$rc" = 0 ] && echo "$v" | grep -Eq '^kmer-diversity-sieve [0-9]+\.[0-9]+\.[0-9]+$'; then
+  ok "serial reports '$v'"
+else
+  bad "--version printed '$v' (exit $rc)"
+fi
+
+echo "== 7. --output is the per-rank files in one =="
+"$WORK/serial" --input "$FASTA" $RUNOPTS --output "$WORK/ser_one.fasta" >/dev/null 2>&1
+cmp -s "$WORK/ser_one.fasta" "$WORK/ser.rank0.fasta" \
+  && ok "serial --output == PREFIX.rank0.fasta" || bad "serial --output differs from --emit-promoted"
+"$WORK/threads" --input "$FASTA" $RUNOPTS --threads 4 --output "$WORK/thr_one.fasta" >/dev/null 2>&1
+cat "$WORK"/thr.rank0.fasta "$WORK"/thr.rank1.fasta "$WORK"/thr.rank2.fasta "$WORK"/thr.rank3.fasta \
+  | cmp -s - "$WORK/thr_one.fasta" \
+  && ok "threads(4) --output == rank0..rank3 concatenated" || bad "threads --output differs"
+"$WORK/serial" --input "$FASTA" $RUNOPTS --output "$WORK/x" --emit-promoted "$WORK/y" >/dev/null 2>&1
+[ $? = 1 ] && ok "--output with --emit-promoted is refused" || bad "--output with --emit-promoted was accepted"
+
+echo "== 8. --no-month-partition collapses a sequence repeated across months =="
+"$WORK/serial" --input "$FASTA" $GATE --emit-promoted "$WORK/mon"   >/dev/null 2>&1
+"$WORK/serial" --input "$FASTA" $GATE --no-month-partition --emit-promoted "$WORK/nomon" >/dev/null 2>&1
+n_on=$(promoted_set "$WORK/mon" | wc -l | tr -d ' ')
+n_off=$(promoted_set "$WORK/nomon" | wc -l | tr -d ' ')
+[ "$n_off" -ge 1 ] && [ "$n_off" -lt "$n_on" ] \
+  && ok "partition off promotes fewer ($n_off < $n_on)" \
+  || bad "partition off promoted $n_off, on promoted $n_on"
+
+echo "== 9. --dedup drops exact duplicates and promotes the same set =="
+"$WORK/serial" --input "$FASTA" $GATE --no-month-partition --dedup --emit-promoted "$WORK/dd" >"$WORK/dd.log" 2>&1
+dup=$(counter "$WORK/dd.log" 'DUPLICATE \(exact\)')
+[ "${dup:-0}" -ge 14 ] && ok "counted ${dup} exact duplicates" || bad "counted ${dup:-0} exact duplicates (fixture holds at least 14)"
+cmp -s "$WORK/dd.rank0.fasta" "$WORK/nomon.rank0.fasta" \
+  && ok "the promoted set is unchanged by --dedup" || bad "--dedup changed the promoted set"
+grep -q 'DUPLICATE' "$WORK/ser.log" \
+  && bad "the default report grew a DUPLICATE line" || ok "the default report is unchanged"
+
+echo "== 10. --emit-by-record: whole headers, a shared header emitted once =="
+python3 - "$WORK/hdr.fasta" <<'PY'
+import random, sys
+random.seed(7)
+rnd = lambda: "".join(random.choice("ACGT") for _ in range(600))
+a, b = rnd(), rnd()
+near_b = b[:300] + ("A" if b[300] != "A" else "C") + b[301:]
+long_hdr = "long|" + "x" * 300
+with open(sys.argv[1], "w") as fh:
+    fh.write(f">{long_hdr}\n{a}\n>shared name\n{b}\n>shared name\n{near_b}\n")
+PY
+"$WORK/serial"  --input "$WORK/hdr.fasta" $GATE --emit-promoted "$WORK/byhdr" >/dev/null 2>&1
+"$WORK/serial"  --input "$WORK/hdr.fasta" $GATE --emit-by-record --output "$WORK/byrec.fasta" >/dev/null 2>&1
+"$WORK/threads" --input "$WORK/hdr.fasta" $GATE --threads 2 --emit-by-record --output "$WORK/byrec_t.fasta" >/dev/null 2>&1
+[ "$(grep -c '^>shared name$' "$WORK/byhdr.rank0.fasta")" = 2 ] \
+  && ok "by header: the unpromoted record sharing a header is emitted too (the old behaviour)" \
+  || bad "by header: expected the shared header twice"
+[ "$(grep -c '^>shared name$' "$WORK/byrec.fasta")" = 1 ] && [ "$(grep -c '^>' "$WORK/byrec.fasta")" = 2 ] \
+  && ok "by record: only the promoted record is emitted" || bad "by record: wrong records emitted"
+[ "$(grep -c "^>long|x\{300\}$" "$WORK/byrec.fasta")" = 1 ] \
+  && ok "by record: a 305-character header survives whole" || bad "by record: the long header was cut"
+[ "$(grep -c "^>long|x\{300\}$" "$WORK/byhdr.rank0.fasta")" = 0 ] \
+  && ok "by header: the same header is cut at 255 (the old behaviour)" || bad "by header: long header not cut?"
+[ "$(grep -c '^>' "$WORK/byrec_t.fasta")" = 2 ] \
+  && ok "threads(2) by record emits the same two records" || bad "threads by record emitted $(grep -c '^>' "$WORK/byrec_t.fasta")"
+if [ "$HAVE_MPI" = 1 ]; then
+  mpirun --oversubscribe -np 2 "$WORK/mpi" --input "$FASTA" $GATE --output "$WORK/mpi_one.fasta" >/dev/null 2>&1
+  [ $? = 1 ] && ok "the MPI build refuses --output" || bad "the MPI build accepted --output"
+else
+  skip "MPI toolchain not found -- the MPI refusal of --output/--emit-by-record not checked"
+fi
 
 echo
 if [ "$FAIL" = 0 ]; then echo "e2e: ALL CHECKS PASSED"; else echo "e2e: FAILURES ABOVE"; fi

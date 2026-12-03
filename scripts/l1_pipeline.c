@@ -91,6 +91,11 @@ static inline double L1_WTIME(void){ struct timespec ts; clock_gettime(CLOCK_MON
 #define LSH_BANDS        16
 #define MASK64 (~0ULL)
 
+#define L1_VERSION "0.3.0"
+/* Run options: set once in main() before any shard starts, read-only afterwards. */
+static int opt_month=1;   /* 0 with --no-month-partition: every record shares one bucket */
+static int opt_dedup=0;   /* 1 with --dedup: exact duplicates are dropped before the gate */
+
 static const uint64_t CMS_SEEDS[CMS_D] = {
     0x9E3779B97F4A7C15ULL, 0xC2B2AE3D27D4EB4FULL,
     0x165667B19E3779F9ULL, 0xD6E8FEB86659FD93ULL
@@ -142,12 +147,36 @@ static void minhash_from_kmers(const uint64_t*km,size_t nu,int m,const uint64_t*
 static double jaccard(const uint64_t*a,const uint64_t*b,int m){int e=0;for(int i=0;i<m;i++)if(a[i]==b[i])e++;return(double)e/m;}
 static double n_fraction(const uint8_t*s,size_t l){if(l==0)return 1.0;size_t a=0;for(size_t i=0;i<l;i++)if(LUT[s[i]]!=255)a++;return 1.0-(double)a/l;}
 
+/* ---- exact-duplicate set (--dedup): 128-bit hashes of the sequence as read (upper-cased),
+ * open addressing, kept at most half full. (0,0) marks an empty slot, so b is never 0. ---- */
+typedef struct { uint64_t*k; uint64_t n,cap; } dset_t;
+static void dset_init(dset_t*d){ d->n=0; d->cap=(uint64_t)1<<12; d->k=calloc(2*d->cap,sizeof(uint64_t));
+    if(!d->k){fprintf(stderr,"dedup set alloc fail\n");L1_ABORT();} }
+static void seq_hash128(const uint8_t*s,size_t l,uint64_t*a,uint64_t*b){
+    uint64_t h1=0x9E3779B97F4A7C15ULL^(uint64_t)l, h2=0xC2B2AE3D27D4EB4FULL+(uint64_t)l, w; size_t i=0;
+    for(;i+8<=l;i+=8){ memcpy(&w,s+i,8); h1=mix64(h1^w,CMS_SEEDS[0]); h2=mix64(h2+w,CMS_SEEDS[1]); }
+    w=0; memcpy(&w,s+i,l-i); h1=mix64(h1^w,CMS_SEEDS[2]); h2=mix64(h2+w,CMS_SEEDS[3]);
+    *a=h1; *b=h2|1; }
+/* returns 1 if (a,b) is new and was added, 0 if it was already there */
+static int dset_add(dset_t*d,uint64_t a,uint64_t b){
+    if(2*(d->n+1)>d->cap){ uint64_t nc=d->cap*2,*nk=calloc(2*nc,sizeof(uint64_t));
+        if(!nk){fprintf(stderr,"dedup set grow fail\n");L1_ABORT();}
+        for(uint64_t i=0;i<d->cap;i++){ if(!d->k[2*i+1])continue;
+            uint64_t j=d->k[2*i]&(nc-1); while(nk[2*j+1])j=(j+1)&(nc-1);
+            nk[2*j]=d->k[2*i]; nk[2*j+1]=d->k[2*i+1]; }
+        free(d->k); d->k=nk; d->cap=nc; }
+    uint64_t i=a&(d->cap-1);
+    while(d->k[2*i+1]){ if(d->k[2*i]==a&&d->k[2*i+1]==b)return 0; i=(i+1)&(d->cap-1); }
+    d->k[2*i]=a; d->k[2*i+1]=b; d->n++; return 1; }
+
 /* ---- novelty promoted-set + LSH band index (from l1_novelty.c) ---- */
 typedef struct { uint64_t key; int *ids; int n,cap; } bucket_t;
 typedef struct { uint64_t*sk; int n,cap,m; bucket_t*buk; uint64_t nbuk,mask,nused;
-                 char**hdrs; } pset_t;    /* hdrs: promoted headers (for --emit) */
+                 char**hdrs; long*recs; } pset_t;   /* hdrs: promoted headers (for --emit);
+                                                      * recs: their ordinals in the shard */
 static void pset_init(pset_t*p,int m,uint64_t log2buk){ p->m=m;p->n=0;p->cap=1024;
     p->sk=malloc((size_t)p->cap*m*sizeof(uint64_t)); p->hdrs=malloc(p->cap*sizeof(char*));
+    p->recs=malloc(p->cap*sizeof(long));
     p->nbuk=(uint64_t)1<<log2buk; p->mask=p->nbuk-1; p->nused=0;
     p->buk=calloc(p->nbuk,sizeof(bucket_t)); }
 /* Date-partitioned novelty: fold the sample's month bucket into the LSH
@@ -191,10 +220,11 @@ static int is_novel(pset_t*p,int mbucket,const uint64_t*sk,double threshold,int 
         for(int t=0;t<b->n;t++){ if(jaccard(sk,&p->sk[(size_t)b->ids[t]*p->m],p->m)>need) return 0; } }
     return 1;
 }
-static void pset_add(pset_t*p,int mbucket,const uint64_t*sk,int R,int B,const char*hdr){
-    if(p->n==p->cap){p->cap*=2;p->sk=realloc(p->sk,(size_t)p->cap*p->m*sizeof(uint64_t));p->hdrs=realloc(p->hdrs,p->cap*sizeof(char*));}
+static void pset_add(pset_t*p,int mbucket,const uint64_t*sk,int R,int B,const char*hdr,long rec){
+    if(p->n==p->cap){p->cap*=2;p->sk=realloc(p->sk,(size_t)p->cap*p->m*sizeof(uint64_t));p->hdrs=realloc(p->hdrs,p->cap*sizeof(char*));
+        p->recs=realloc(p->recs,p->cap*sizeof(long));}
     memcpy(&p->sk[(size_t)p->n*p->m],sk,p->m*sizeof(uint64_t));
-    p->hdrs[p->n]= hdr?strdup(hdr):NULL;
+    p->hdrs[p->n]= hdr?strdup(hdr):NULL; p->recs[p->n]=rec;
     for(int band=0;band<B;band++) bucket_add(p,band_key(mbucket,band,sk,R),p->n); p->n++;
 }
 /* release everything pset_init/pset_add allocated: sketches, strdup'd headers, and the
@@ -203,6 +233,7 @@ static void pset_free(pset_t*p){
     if(!p) return;
     for(int i=0;i<p->n;i++) free(p->hdrs[i]);
     free(p->hdrs); p->hdrs=NULL;
+    free(p->recs); p->recs=NULL;
     free(p->sk); p->sk=NULL;
     for(uint64_t b=0;b<p->nbuk;b++) free(p->buk[b].ids);
     free(p->buk); p->buk=NULL;
@@ -218,16 +249,22 @@ static int month_bucket(const char*hdr){
     int mo=(p[5]-'0')*10+(p[6]-'0'); if(mo<1||mo>12) return -1;
     return y*12+(mo-1);
 }
+/* the bucket a record is judged in: its month, or one shared bucket with --no-month-partition */
+#define L1_MONTH(hdr) (opt_month?month_bucket(hdr):-1)
 
 /* fixed-width header for the gathered/merged promoted set (bytes are backend-portable) */
 #define HW 256
 
 /* ---- streaming core, shared by every backend (file-scope macro so it can expand both in
  * main() -- MPI/serial -- and inside the per-thread worker). It references cms, ps and the
- * per-shard warmup stats (sc_sum/sc_sqsum/sc_n) as locals in whatever scope it is used, so
+ * per-shard warmup stats (sc_sum/sc_sqsum/sc_n), plus ds and n_dup for --dedup, as locals in
+ * whatever scope it is used, so
  * admission always uses the PER-SHARD CMS and PER-SHARD warmup ramp (never shared, never
  * atomic) -- this is what makes THREADS==MPI given the same partition. ---- */
 #define PIPE_PROCESS() do{ if(in_seq){ n_mine++; \
+    /* EXACT DUPLICATES (--dedup): the first copy goes on, later copies stop here. */ \
+    int dup=0; if(opt_dedup){ uint64_t ha,hb; seq_hash128(seq,seqlen,&ha,&hb); dup=!dset_add(&ds,ha,hb); } \
+    if(dup){ n_dup++; } else \
     /* COMPLETENESS GATE (§2.22): drop partial/gappy genomes BEFORE novelty can promote them for \
      * being k-mer-sparse. Cheap length + N-fraction check, before k-mer extraction. */ \
     if((long)seqlen<min_len || n_fraction(seq,seqlen)>max_n_frac){ n_lowqual++; } else { \
@@ -251,8 +288,8 @@ static int month_bucket(const char*hdr){
             /* NOVELTY on admitted only, reusing the SAME k-mers. Date-partitioned: \
              * novelty judged within the sample's month bucket. */ \
             minhash_from_kmers(kbuf,nu,m,salts,sk); \
-            int mb=month_bucket(hdr); \
-            if(is_novel(&ps,mb,sk,threshold,R,B)) pset_add(&ps,mb,sk,R,B,hdr); \
+            int mb=L1_MONTH(hdr); \
+            if(is_novel(&ps,mb,sk,threshold,R,B)) pset_add(&ps,mb,sk,R,B,hdr,n_mine-1); \
         } } } \
     if(limit && n_mine>=limit) stop=1; } }while(0)
 
@@ -278,7 +315,7 @@ typedef struct {
     double outlier_sd,max_n_frac,threshold;
     const uint64_t*salts;
     /* out */
-    pset_t ps; long n_mine,n_admit,n_reject,n_skip,n_lowqual; double dt; off_t ms,me;
+    pset_t ps; long n_mine,n_admit,n_reject,n_skip,n_lowqual,n_dup; double dt; off_t ms,me;
 } shard_t;
 
 static void run_shard(shard_t*S){
@@ -287,6 +324,7 @@ static void run_shard(shard_t*S){
     const uint64_t*salts=S->salts;
     cms_t cms; cms_init(&cms);
     pset_t ps; pset_init(&ps,m,20);
+    dset_t ds; dset_init(&ds); long n_dup=0;
     FILE*fp=fopen(S->input,"rb"); if(!fp){fprintf(stderr,"open fail\n");L1_ABORT();}
     /* byte-range shard: SAME snap-to-'>' boundary logic as the MPI path, with tid/nshard in
      * place of rank/nproc so a THREADS run reproduces MPI's partition (and thus its results)
@@ -318,17 +356,25 @@ static void run_shard(shard_t*S){
     fclose(fp);
     double t1=L1_WTIME();
     /* free the shard's admission scratch; hand back only the promoted set + tallies */
-    free(cms.t); free(seq); free(hdr); free(kbuf); free(sk); free(line);
+    free(cms.t); free(ds.k); free(seq); free(hdr); free(kbuf); free(sk); free(line);
     S->ps=ps; S->n_mine=n_mine; S->n_admit=n_admit; S->n_reject=n_reject;
-    S->n_skip=n_skip; S->n_lowqual=n_lowqual; S->dt=t1-t0;
+    S->n_skip=n_skip; S->n_lowqual=n_lowqual; S->n_dup=n_dup; S->dt=t1-t0;
 }
 
-/* emit re-scan for one shard byte range -> PREFIX.rank<idx>.fasta (same filename shape as MPI). */
-static void emit_shard(const char*input, off_t ms, off_t me, int idx,
-                       const char*emit, const char*promoted_hdrs, int n_promoted){
-    char outpath[4096]; snprintf(outpath,sizeof outpath,"%s.rank%d.fasta",emit,idx);
-    FILE*of=fopen(outpath,"w");
-    FILE*fp2=fopen(input,"rb"); fseeko(fp2,ms,SEEK_SET);
+/* where shard `idx` is emitted: FILE itself with --output, else PREFIX.rank<idx>.fasta
+ * (same filename shape as MPI). */
+static void emit_path(char*buf,size_t n,const char*emit,const char*output,int idx){
+    if(output) snprintf(buf,n,"%s",output); else snprintf(buf,n,"%s.rank%d.fasta",emit,idx); }
+static FILE*emit_open(const char*outpath,const char*mode){
+    FILE*of=fopen(outpath,mode);
+    if(!of){fprintf(stderr,"cannot write %s\n",outpath);L1_ABORT();} return of; }
+
+/* emit re-scan for one shard byte range, matching records by (truncated) header text */
+static void emit_shard(const char*input, off_t ms, off_t me, const char*outpath, const char*mode,
+                       const char*promoted_hdrs, int n_promoted){
+    FILE*of=emit_open(outpath,mode);
+    FILE*fp2=fopen(input,"rb"); if(!fp2){fprintf(stderr,"open fail\n");L1_ABORT();}
+    fseeko(fp2,ms,SEEK_SET);
     char*ln=NULL; size_t lcp=0; ssize_t l2; long ehoff; size_t seqcap=1<<20;
     char curh[HW]={0}; uint8_t*ebuf=malloc(seqcap); size_t ebl=0; int have=0;
     while((l2=getline(&ln,&lcp,fp2))>=0){
@@ -344,14 +390,39 @@ static void emit_shard(const char*input, off_t ms, off_t me, int idx,
     if(have) FLUSH_EMIT();
     fclose(fp2); fclose(of); free(ebuf); free(ln);
 }
+
+/* --emit-by-record: the same re-scan, matching by ordinal instead. recs[] holds the promoted
+ * records' ordinals within this byte range, ascending, counted exactly as run_shard counts
+ * them. Headers are written whole, and a record is written once however many others share
+ * its header. */
+static void emit_records(const char*input, off_t ms, off_t me, const char*outpath, const char*mode,
+                         const long*recs, int nrec){
+    FILE*of=emit_open(outpath,mode);
+    FILE*fp2=fopen(input,"rb"); if(!fp2){fprintf(stderr,"open fail\n");L1_ABORT();}
+    fseeko(fp2,ms,SEEK_SET);
+    char*ln=NULL; size_t lcp=0; ssize_t l2; long rec=-1; int next=0,on=0;
+    while((l2=getline(&ln,&lcp,fp2))>=0){
+        size_t L=l2; while(L>0&&(ln[L-1]=='\n'||ln[L-1]=='\r'))L--;
+        if(ln[0]=='>'){ if(on){fputc('\n',of);on=0;}
+            if(ftello(fp2)-l2>=me||next>=nrec)break;
+            rec++;
+            if(rec==recs[next]){ fwrite(ln,1,L,of); fputc('\n',of); on=1; next++; }
+        } else if(on){ for(size_t z=0;z<L;z++) ln[z]=toupper((unsigned char)ln[z]); fwrite(ln,1,L,of); }
+    }
+    if(on) fputc('\n',of);
+    fclose(fp2); fclose(of); free(ln);
+}
 #endif /* !USE_MPI */
 
 #if defined(USE_THREADS)
 static void*shard_thread(void*a){ run_shard((shard_t*)a); return NULL; }
-typedef struct { const char*input; off_t ms,me; int idx; const char*emit;
-                 const char*promoted_hdrs; int n_promoted; } emit_arg_t;
+typedef struct { const char*input; off_t ms,me; char outpath[4096];
+                 const char*promoted_hdrs; int n_promoted;
+                 const long*recs; int nrec; int byrec; } emit_arg_t;
 static void*emit_thread(void*a){ emit_arg_t*e=(emit_arg_t*)a;
-    emit_shard(e->input,e->ms,e->me,e->idx,e->emit,e->promoted_hdrs,e->n_promoted); return NULL; }
+    if(e->byrec) emit_records(e->input,e->ms,e->me,e->outpath,"w",e->recs,e->nrec);
+    else emit_shard(e->input,e->ms,e->me,e->outpath,"w",e->promoted_hdrs,e->n_promoted);
+    return NULL; }
 #endif
 
 /* Define L1_NO_MAIN to compile this file as a library of static primitives for unit tests
@@ -368,7 +439,10 @@ int main(int argc,char**argv){
     int rank=0,nproc=1;
 #endif
     init_lut();
-    const char*input=NULL,*emit=NULL; int k=DEF_K,m=DEF_M,warmup=DEF_WARMUP; long limit=0;
+    for(int a=1;a<argc;a++) if(!strcmp(argv[a],"--version")){
+        if(rank==0)printf("kmer-diversity-sieve %s\n",L1_VERSION); L1_FINALIZE(); return 0; }
+    const char*input=NULL,*emit=NULL,*output=NULL; int byrec=0;
+    int k=DEF_K,m=DEF_M,warmup=DEF_WARMUP; long limit=0;
     long min_len=27000; double max_n_frac=0.05;   /* completeness gate (§2.22): drop partial/gappy */
     double outlier_sd=DEF_OUTLIER_SD,threshold=DEF_THRESHOLD;
     int nthreads=1;
@@ -387,8 +461,16 @@ int main(int argc,char**argv){
         else if(!strcmp(argv[a],"--min-len"))min_len=atol(argv[++a]);
         else if(!strcmp(argv[a],"--max-n-frac"))max_n_frac=atof(argv[++a]);
         else if(!strcmp(argv[a],"--threads"))nthreads=atoi(argv[++a]);   /* threads backend only */
+        else if(!strcmp(argv[a],"--output")&&a+1<argc)output=argv[++a];
+        else if(!strcmp(argv[a],"--emit-by-record"))byrec=1;
+        else if(!strcmp(argv[a],"--dedup"))opt_dedup=1;
+        else if(!strcmp(argv[a],"--no-month-partition"))opt_month=0;
     }
     if(!input){if(rank==0)fprintf(stderr,"--input required\n");L1_FINALIZE();return 1;}
+    if(emit&&output){if(rank==0)fprintf(stderr,"--output and --emit-promoted both name the output; give one\n");L1_FINALIZE();return 1;}
+#ifdef USE_MPI
+    if(output||byrec){if(rank==0)fprintf(stderr,"--output and --emit-by-record are not available in the MPI build; use the serial or threads build\n");L1_FINALIZE();return 1;}
+#endif
 #ifndef USE_THREADS
     (void)nthreads;   /* parsed unconditionally so --threads is accepted/ignored in MPI/serial */
 #endif
@@ -400,7 +482,10 @@ int main(int argc,char**argv){
      * tallies are reduced into the g_* accumulators. Filled per-backend below. ---- */
     int shards=nproc;                 /* what the banner reports as the parallel width */
     int total=0; uint64_t*allsk=NULL; char*allhdr=NULL;
-    long g_mine=0,g_admit=0,g_reject=0,g_skip=0,g_lowqual=0; double maxdt=0;
+    long g_mine=0,g_admit=0,g_reject=0,g_skip=0,g_lowqual=0,g_dup=0; double maxdt=0;
+#ifndef USE_MPI
+    long**srec=NULL; int*snrec=NULL;  /* --emit-by-record: surviving ordinals per shard */
+#endif
 #ifndef USE_THREADS
     off_t ms=0,me=0;                  /* this process's byte range (MPI/serial), reused for emit.
                                        * THREADS uses each thread's saved sh[t].ms/me instead. */
@@ -410,6 +495,7 @@ int main(int argc,char**argv){
     /* ================= MPI BACKEND (unchanged behavior) ================= */
     cms_t cms; cms_init(&cms);
     pset_t ps; pset_init(&ps,m,20);
+    dset_t ds; dset_init(&ds); long n_dup=0;   /* per-rank: a duplicate in another rank is left to the merge */
 
     /* byte-range shard */
     FILE*fp=fopen(input,"rb"); if(!fp){if(rank==0)fprintf(stderr,"open fail\n");MPI_Abort(MPI_COMM_WORLD,1);}
@@ -467,6 +553,7 @@ int main(int argc,char**argv){
     MPI_Reduce(&n_reject,&g_reject,1,MPI_LONG,MPI_SUM,0,MPI_COMM_WORLD);
     MPI_Reduce(&n_skip,&g_skip,1,MPI_LONG,MPI_SUM,0,MPI_COMM_WORLD);
     MPI_Reduce(&n_lowqual,&g_lowqual,1,MPI_LONG,MPI_SUM,0,MPI_COMM_WORLD);
+    MPI_Reduce(&n_dup,&g_dup,1,MPI_LONG,MPI_SUM,0,MPI_COMM_WORLD);
     double dt=t1-t0; MPI_Reduce(&dt,&maxdt,1,MPI_DOUBLE,MPI_MAX,0,MPI_COMM_WORLD);
 
 #elif defined(USE_THREADS)
@@ -490,14 +577,19 @@ int main(int argc,char**argv){
      * the same deterministic order (which of two tie-distant same-month candidates wins). */
     for(int t=0;t<nthreads;t++) total+=sh[t].ps.n;
     allsk=malloc((size_t)total*m*sizeof(uint64_t)); allhdr=calloc((size_t)total*HW,1);
+    /* which shard and ordinal each gathered candidate is, for --emit-by-record */
+    int*allshard=malloc(((size_t)total+1)*sizeof(int)); long*allrec=malloc(((size_t)total+1)*sizeof(long));
+    srec=calloc(nthreads,sizeof(long*)); snrec=calloc(nthreads,sizeof(int));
+    for(int t=0;t<nthreads;t++) srec[t]=malloc(((size_t)sh[t].ps.n+1)*sizeof(long));
     int woff=0;
     for(int t=0;t<nthreads;t++){ pset_t*P=&sh[t].ps;
         for(int i=0;i<P->n;i++){ memcpy(&allsk[(size_t)woff*m],&P->sk[(size_t)i*m],m*sizeof(uint64_t));
-            if(P->hdrs[i]) strncpy(&allhdr[(size_t)woff*HW],P->hdrs[i],HW-1); woff++; } }
+            if(P->hdrs[i]) strncpy(&allhdr[(size_t)woff*HW],P->hdrs[i],HW-1);
+            allshard[woff]=t; allrec[woff]=P->recs[i]; woff++; } }
     /* only the scalar tallies are reduced across shards -- the CMS is never merged (per-shard
      * running oracle) and warmup stats stay per-thread. */
     for(int t=0;t<nthreads;t++){ g_mine+=sh[t].n_mine; g_admit+=sh[t].n_admit; g_reject+=sh[t].n_reject;
-        g_skip+=sh[t].n_skip; g_lowqual+=sh[t].n_lowqual; if(sh[t].dt>maxdt)maxdt=sh[t].dt; }
+        g_skip+=sh[t].n_skip; g_lowqual+=sh[t].n_lowqual; g_dup+=sh[t].n_dup; if(sh[t].dt>maxdt)maxdt=sh[t].dt; }
 
 #else
     /* ================= SERIAL BACKEND (drift-free reference oracle) ================= */
@@ -521,7 +613,10 @@ int main(int argc,char**argv){
     for(int i=0;i<total;i++){ memcpy(&allsk[(size_t)i*m],&ps.sk[(size_t)i*m],m*sizeof(uint64_t));
         if(ps.hdrs[i]) strncpy(&allhdr[(size_t)i*HW],ps.hdrs[i],HW-1); }
     g_mine=S.n_mine; g_admit=S.n_admit; g_reject=S.n_reject; g_skip=S.n_skip; g_lowqual=S.n_lowqual;
-    maxdt=S.dt;
+    g_dup=S.n_dup; maxdt=S.dt;
+    srec=calloc(1,sizeof(long*)); snrec=calloc(1,sizeof(int));
+    srec[0]=malloc(((size_t)total+1)*sizeof(long)); snrec[0]=total;
+    if(total) memcpy(srec[0],ps.recs,(size_t)total*sizeof(long));
 #endif
 
     /* ---- PHASE 2 merge + report (rank0 only; rank==0 always true for serial/threads) ---- */
@@ -535,8 +630,11 @@ int main(int argc,char**argv){
         for(int i=0;i<total;i++){ uint64_t*msk=&allsk[(size_t)i*m];
             /* cross-shard merge must ALSO partition by month (else same-seq/different-month
              * candidates collapse), so recompute the month from the gathered header. */
-            int mb=month_bucket(&allhdr[(size_t)i*HW]);
-            if(is_novel(&merged,mb,msk,threshold,R,B)){ pset_add(&merged,mb,msk,R,B,NULL);
+            int mb=L1_MONTH(&allhdr[(size_t)i*HW]);
+            if(is_novel(&merged,mb,msk,threshold,R,B)){ pset_add(&merged,mb,msk,R,B,NULL,0);
+#ifdef USE_THREADS
+                srec[allshard[i]][snrec[allshard[i]]++]=allrec[i];
+#endif
                 memcpy(&promoted_hdrs[(size_t)n_promoted*HW],&allhdr[(size_t)i*HW],HW); n_promoted++; } }
         pset_free(&merged);   /* survivor headers already copied into promoted_hdrs */
 #else
@@ -548,6 +646,7 @@ int main(int argc,char**argv){
         printf("\n=== L1 PIPELINE (composed: admission + novelty, one pass) ===\n");
         printf("input=%s nproc=%d k=%d sketch=%d threshold=%g\n",input,shards,k,m,threshold);
         printf("seen (input genomes) : %ld\n",g_mine);
+        if(opt_dedup) printf("  DUPLICATE (exact)  : %ld  (%.3f%%)  [--dedup]\n",g_dup,100.0*g_dup/(g_mine>0?g_mine:1));
         printf("  LOW-QUAL (partial) : %ld  (%.3f%%)  [completeness gate: <%ld nt or >%.0f%% N]\n",
                g_lowqual,100.0*g_lowqual/(g_mine>0?g_mine:1),min_len,100*max_n_frac);
         printf("  skip(no kmers)     : %ld\n",g_skip);
@@ -562,12 +661,12 @@ int main(int argc,char**argv){
     /* free the big per-shard structures before the emit re-scan — CMS/pset no longer needed;
      * halves peak memory during emit (matters at scale — this class of over-allocation OOM'd nodes). */
 #ifdef USE_MPI
-    free(cms.t); cms.t=NULL;
+    free(cms.t); cms.t=NULL; free(ds.k);
     pset_free(&ps); free(kbuf); free(sk);
     if(rank==0){ free(allsk); free(allhdr); }   /* gather buffers (rank0-only) */
 #elif defined(USE_THREADS)
     for(int t=0;t<nthreads;t++) pset_free(&sh[t].ps);
-    free(allsk); free(allhdr);
+    free(allsk); free(allhdr); free(allshard); free(allrec);
 #else
     pset_free(&ps); free(allsk); free(allhdr);
 #endif
@@ -603,29 +702,44 @@ int main(int argc,char**argv){
         if(rank==0) fprintf(stderr,"[emit] promoted genomes written to %s.rank*.fasta (concat for L2 input)\n",emit);
     }
 #elif defined(USE_THREADS)
-    if(emit){
+    if(emit||output){
         /* sort the shared promoted set ONCE; emit threads only bsearch it (read-only => lock-free).
          * Per-thread PREFIX.rank<tid>.fasta files: same filename shape as MPI, no write mutex,
          * and each thread reuses its SAVED (ms,me) so emit uses the exact processing partition. */
         qsort(promoted_hdrs,n_promoted,HW,(int(*)(const void*,const void*))strcmp);
+        if(output){   /* one file: shards appended in order, on this thread */
+            for(int t=0;t<nthreads;t++){ const char*mode=t?"a":"w";
+                if(byrec) emit_records(input,sh[t].ms,sh[t].me,output,mode,srec[t],snrec[t]);
+                else emit_shard(input,sh[t].ms,sh[t].me,output,mode,promoted_hdrs,n_promoted); }
+            fprintf(stderr,"[emit] promoted genomes written to %s\n",output);
+        } else {
         pthread_t*eth=malloc(nthreads*sizeof(pthread_t)); emit_arg_t*ea=malloc(nthreads*sizeof(emit_arg_t));
         for(int t=0;t<nthreads;t++){ ea[t].input=input; ea[t].ms=sh[t].ms; ea[t].me=sh[t].me;
-            ea[t].idx=t; ea[t].emit=emit; ea[t].promoted_hdrs=promoted_hdrs; ea[t].n_promoted=n_promoted;
+            emit_path(ea[t].outpath,sizeof ea[t].outpath,emit,NULL,t);
+            ea[t].promoted_hdrs=promoted_hdrs; ea[t].n_promoted=n_promoted;
+            ea[t].recs=srec[t]; ea[t].nrec=snrec[t]; ea[t].byrec=byrec;
             pthread_create(&eth[t],NULL,emit_thread,&ea[t]); }
         for(int t=0;t<nthreads;t++) pthread_join(eth[t],NULL);   /* join == barrier */
         free(eth); free(ea);
         fprintf(stderr,"[emit] promoted genomes written to %s.rank*.fasta (concat for L2 input)\n",emit);
+        }
     }
+    for(int t=0;t<nthreads;t++) free(srec[t]);
+    free(srec); free(snrec);
     free(sh); free(th);
     free(promoted_hdrs);
 #else
-    if(emit){
+    if(emit||output){
         qsort(promoted_hdrs,n_promoted,HW,(int(*)(const void*,const void*))strcmp);
         /* one shard = the whole file; PREFIX.rank0.fasta matches the MPI single-rank convention
          * so downstream `cat PREFIX.rank*.fasta` concat scripts keep working. */
-        emit_shard(input,ms,me,0,emit,promoted_hdrs,n_promoted);
-        fprintf(stderr,"[emit] promoted genomes written to %s.rank0.fasta (concat for L2 input)\n",emit);
+        char outpath[4096]; emit_path(outpath,sizeof outpath,emit,output,0);
+        if(byrec) emit_records(input,ms,me,outpath,"w",srec[0],snrec[0]);
+        else emit_shard(input,ms,me,outpath,"w",promoted_hdrs,n_promoted);
+        if(output) fprintf(stderr,"[emit] promoted genomes written to %s\n",output);
+        else fprintf(stderr,"[emit] promoted genomes written to %s.rank0.fasta (concat for L2 input)\n",emit);
     }
+    free(srec[0]); free(srec); free(snrec);
     free(promoted_hdrs);
 #endif
 

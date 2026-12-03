@@ -151,6 +151,71 @@ static void test_pset_band_index_grows(void) {
     pset_free(&p);
 }
 
+/* ================= exact-duplicate set (--dedup) ================= */
+static void test_dedup_set(void) {
+    dset_t d; dset_init(&d);
+    uint64_t a, b, a2, b2;
+    seq_hash128((const uint8_t *)"ACGTACGTACGT", 12, &a, &b);
+    seq_hash128((const uint8_t *)"ACGTACGTACGT", 12, &a2, &b2);
+    CHECK(a == a2 && b == b2, "the same bytes hash the same");
+    CHECK(b != 0, "the second word is never 0, which marks an empty slot");
+    CHECK(dset_add(&d, a, b) == 1, "a first copy is new");
+    CHECK(dset_add(&d, a, b) == 0, "a second copy is a duplicate");
+
+    /* a change in the tail bytes, and a strict prefix, are different sequences */
+    seq_hash128((const uint8_t *)"ACGTACGTACGA", 12, &a2, &b2);
+    CHECK(a != a2 || b != b2, "a last-base change changes the hash");
+    seq_hash128((const uint8_t *)"ACGTACGT", 8, &a2, &b2);
+    CHECK(a != a2 || b != b2, "a prefix is not the same sequence");
+    seq_hash128((const uint8_t *)"", 0, &a2, &b2);
+    CHECK(dset_add(&d, a2, b2) == 1 && dset_add(&d, a2, b2) == 0, "empty sequences collapse too");
+
+    /* growth: far past the initial 4096 slots, nothing is lost and nothing is invented */
+    enum { N = 20000 };
+    int fresh = 0, again = 0;
+    char buf[32];
+    for (int i = 0; i < N; i++) {
+        int n = snprintf(buf, sizeof buf, "seq%d", i);
+        seq_hash128((const uint8_t *)buf, (size_t)n, &a2, &b2);
+        fresh += dset_add(&d, a2, b2);
+    }
+    for (int i = 0; i < N; i++) {
+        int n = snprintf(buf, sizeof buf, "seq%d", i);
+        seq_hash128((const uint8_t *)buf, (size_t)n, &a2, &b2);
+        again += dset_add(&d, a2, b2);
+    }
+    CHECK(fresh == N, "every distinct sequence is new once (%d of %d)", fresh, N);
+    CHECK(again == 0, "and a duplicate ever after (%d re-added)", again);
+    CHECK(2 * d.n <= d.cap, "the set stays at most half full (n=%llu cap=%llu)",
+          (unsigned long long)d.n, (unsigned long long)d.cap);
+    free(d.k);
+}
+
+/* ================= --no-month-partition ================= */
+static void test_month_switch(void) {
+    opt_month = 1;
+    CHECK(L1_MONTH("x|2021-01-15|y") == 2021 * 12, "partition on: the header's month");
+    opt_month = 0;
+    CHECK(L1_MONTH("x|2021-01-15|y") == -1, "partition off: one shared bucket");
+    CHECK(L1_MONTH("no-pipe") == -1, "partition off: undated is the same bucket");
+    opt_month = 1;
+}
+
+/* ================= promoted records remember their ordinal (--emit-by-record) ============ */
+static void test_pset_keeps_ordinals(void) {
+    enum { M = 16, N = 3000 };                 /* past the initial capacity of 1024 */
+    pset_t p; pset_init(&p, M, 10);
+    uint64_t sk[M];
+    for (int i = 0; i < N; i++) {
+        for (int j = 0; j < M; j++) sk[j] = (uint64_t)i * 1000003ULL + (uint64_t)j;
+        pset_add(&p, -1, sk, 1, M, NULL, (long)i * 7);
+    }
+    int right = 0;
+    for (int i = 0; i < N; i++) if (p.recs[i] == (long)i * 7) right++;
+    CHECK(p.n == N && right == N, "every ordinal survives the reallocations (%d of %d)", right, N);
+    pset_free(&p);
+}
+
 int main(void) {
     init_lut();
     test_genome_kmers();
@@ -159,6 +224,9 @@ int main(void) {
     test_cms();
     test_minhash_jaccard();
     test_pset_band_index_grows();
+    test_dedup_set();
+    test_month_switch();
+    test_pset_keeps_ordinals();
 
     fprintf(stderr, "\nunit_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

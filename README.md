@@ -146,6 +146,11 @@ which byte-range of the input and how the per-shard promoted sets are merged.*
 | `--warmup` | off | records to warm the Count-Min sketch before admission starts; **admission is off unless this is set** |
 | `--limit` | 0 (all) | cap records (smoke tests) |
 | `--threads` | online CPUs | **threads backend only:** number of pthreads (each owns a byte-range) |
+| `--output` | *(off)* | write the promoted records to this one file instead of `PREFIX.rank*.fasta` (serial and threads builds) |
+| `--emit-by-record` | off | emit promoted records by their position in the input rather than by header text (serial and threads builds) |
+| `--dedup` | off | drop exact duplicate sequences before the completeness gate; the first copy is kept |
+| `--no-month-partition` | off | judge novelty across the whole input instead of within each header month |
+| `--version` | | print the version and exit |
 
 The `27000` / `0.05` defaults are sized for coronavirus-length genomes —
 **override `--min-len` and `--max-n-frac` for any other organism.**
@@ -162,6 +167,29 @@ contributes tens of times as many never-seen k-mers as a later one, so there is 
 a caller can stay under, and which lineages survive depends on their order in the input.
 Measured on a 2,100-record cohort followed by a 3% divergent lineage, the whole lineage was
 rejected; the same lineage placed first was kept. It is therefore off unless asked for.
+
+### Flags for sequences that are not dated genomes
+
+The defaults assume an archive of dated genomes with short, unique headers. Four flags
+change that, and none of them alters a run that does not pass it.
+
+- `--no-month-partition`. Novelty is normally judged within a month, read from the header
+  as `name|YYYY-MM-...`. A header that happens to carry a `|` followed by a date is
+  partitioned whether or not that was intended. With this flag every record shares one
+  bucket.
+- `--dedup`. Exact duplicates (same sequence, case ignored) are counted and dropped before
+  anything else looks at them, and the report gains a `DUPLICATE (exact)` line. With the
+  month partition off this does not change which records are promoted, since a copy of a
+  record is never novel; it saves the work of sketching it. In the threads and MPI builds
+  the set is kept per shard, and a copy in another shard is left to the merge.
+- `--emit-by-record`. By default the promoted set is written by matching header text, cut
+  at 255 characters, so a longer header is truncated in the output and every record that
+  shares a promoted record's header is written with it. With this flag records are matched
+  by their position in the input: headers come through whole and a record is written once.
+- `--output FILE`. One output file. The threads build appends its shards in order.
+
+`--output` and `--emit-by-record` are in the serial and threads builds. The MPI build
+refuses them with a message.
 
 ## Calibrating `--threshold` and `--sketch`
 
@@ -270,6 +298,8 @@ nodes as you can give it.
 ```sh
 cat P.rank*.fasta > promoted.fasta
 ```
+
+In the serial and threads builds, `--output promoted.fasta` writes that file directly.
 
 That `promoted.fasta` is the handoff to **L2** — whatever analysis you want to
 run on the reduced set. L1 does not prescribe L2; it just guarantees L2 gets a
