@@ -138,10 +138,16 @@ static size_t genome_kmers(const uint8_t*seq,size_t len,int k,uint64_t*out,size_
     size_t nu=0; for(size_t z=0;z<nout;z++) if(z==0||out[z]!=out[z-1]) out[nu++]=out[z];
     return nu;
 }
+/* The all-A k-mer's canonical code is 0, the one value a multiply cannot move: every salt
+ * sends it to 0, the smallest hash there is, so any two genomes holding a run of k A (or T)
+ * would share a whole sketch and read as identical. It is hashed as ~0 instead, a code no
+ * canonical k-mer has (for k<32 it is out of range; for k=32 it is all-T, whose canonical
+ * form is 0). Every other k-mer hashes as before. */
+#define KMER_ZERO_HASHED_AS (~0ULL)
 /* MinHash FROM already-extracted distinct k-mers (reuse — no re-parse). Matches oracle. */
 static void minhash_from_kmers(const uint64_t*km,size_t nu,int m,const uint64_t*salts,uint64_t*sk){
     for(int i=0;i<m;i++) sk[i]=MASK64;
-    for(size_t z=0;z<nu;z++){ uint64_t can=km[z];
+    for(size_t z=0;z<nu;z++){ uint64_t can=km[z]?km[z]:KMER_ZERO_HASHED_AS;
         for(int h=0;h<m;h++){uint64_t x=(can*salts[h])&MASK64; x^=x>>29; if(x<sk[h])sk[h]=x;} }
 }
 static double jaccard(const uint64_t*a,const uint64_t*b,int m){int e=0;for(int i=0;i<m;i++)if(a[i]==b[i])e++;return(double)e/m;}

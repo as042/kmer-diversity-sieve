@@ -14,6 +14,7 @@
 #   8. --no-month-partition collapses the same sequence across months
 #   9. --dedup drops exact duplicates and promotes the same set
 #  10. --emit-by-record keeps whole headers and emits a shared header once
+#  11. a run of k A or T shared by unrelated sequences does not make them duplicates
 #
 # MPI is optional: if mpicc/mpirun are absent, the MPI lane is SKIPPED (not failed)
 # so the suite still runs on a laptop with just a C compiler.
@@ -173,6 +174,30 @@ if [ "$HAVE_MPI" = 1 ]; then
 else
   skip "MPI toolchain not found -- the MPI refusal of --output/--emit-by-record not checked"
 fi
+
+echo "== 11. a shared run of k A (or T) is one shared k-mer, not a shared sketch =="
+python3 - "$WORK" <<'PY'
+import random, sys
+random.seed(11)
+work = sys.argv[1]
+rnd = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+# Unrelated sequences: no two share more than chance. In `polya` each also holds a run of
+# 31 A or 31 T (one canonical 31-mer, code 0); `plain` is the same sequences without it.
+seqs = [rnd(600) for _ in range(12)]
+with open(f"{work}/polya.fasta", "w") as a, open(f"{work}/plain.fasta", "w") as b:
+    for i, s in enumerate(seqs):
+        run = ("A" if i % 2 else "T") * 31
+        a.write(f">r{i}\n{s[:300]}G{run}C{s[300:]}\n")
+        b.write(f">r{i}\n{s[:300]}GC{s[300:]}\n")
+PY
+for k in 31 15; do
+  "$WORK/serial" --input "$WORK/polya.fasta" $GATE --k $k --no-month-partition --emit-by-record --output "$WORK/polya_$k.fasta" >/dev/null 2>&1
+  "$WORK/serial" --input "$WORK/plain.fasta" $GATE --k $k --no-month-partition --emit-by-record --output "$WORK/plain_$k.fasta" >/dev/null 2>&1
+  np=$(grep -c '^>' "$WORK/polya_$k.fasta"); nq=$(grep -c '^>' "$WORK/plain_$k.fasta")
+  [ "$nq" = 12 ] && [ "$np" = 12 ] \
+    && ok "k=$k: all 12 unrelated sequences are promoted, with the run ($np) and without ($nq)" \
+    || bad "k=$k: promoted $np of 12 with a poly-A/T run, $nq of 12 without"
+done
 
 echo
 if [ "$FAIL" = 0 ]; then echo "e2e: ALL CHECKS PASSED"; else echo "e2e: FAILURES ABOVE"; fi

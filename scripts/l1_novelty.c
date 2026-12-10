@@ -44,7 +44,9 @@ static void init_lut(void){
 }
 
 /* ---- MinHash sketch of a genome (EXACT match to Python oracle) ---- */
-/* Python: h = (kmer * salt) & MASK64 ; h ^= h >> 29 ; per-hash min over all kmers. */
+/* Python: h = (kmer * salt) & MASK64 ; h ^= h >> 29 ; per-hash min over all kmers.
+ * The all-A k-mer (code 0) is hashed as ~0: a multiply leaves 0 at 0 under every salt. */
+#define KMER_ZERO_HASHED_AS (~0ULL)
 static int minhash(const uint8_t*seq,size_t len,int k,int m,const uint64_t*salts,uint64_t*sk){
     for(int i=0;i<m;i++) sk[i]=MASK64;
     if(len<(size_t)k) return 0;
@@ -58,12 +60,12 @@ static int minhash(const uint8_t*seq,size_t len,int k,int m,const uint64_t*salts
             uint64_t fwd=0,rev=0;
             for(size_t z=0;z<(size_t)k;z++){uint64_t c=LUT[seq[i+z]];
                 fwd=((fwd<<2)|c)&kmask; rev=(rev>>2)|((uint64_t)(3-c)<<(2*(k-1)));}
-            uint64_t can=fwd<rev?fwd:rev;
+            uint64_t can=fwd<rev?fwd:rev; if(!can)can=KMER_ZERO_HASHED_AS;
             any=1;
             for(int h=0;h<m;h++){uint64_t x=(can*salts[h])&MASK64; x^=x>>29; if(x<sk[h])sk[h]=x;}
             for(size_t z=i+k;z<j;z++){uint64_t c=LUT[seq[z]];
                 fwd=((fwd<<2)|c)&kmask; rev=(rev>>2)|((uint64_t)(3-c)<<(2*(k-1)));
-                can=fwd<rev?fwd:rev;
+                can=fwd<rev?fwd:rev; if(!can)can=KMER_ZERO_HASHED_AS;
                 for(int h=0;h<m;h++){uint64_t x=(can*salts[h])&MASK64; x^=x>>29; if(x<sk[h])sk[h]=x;}
             }
         }

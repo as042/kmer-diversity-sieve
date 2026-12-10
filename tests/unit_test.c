@@ -107,6 +107,45 @@ static void test_minhash_jaccard(void) {
     double j = jaccard(ska, skb, m);
     CHECK(j < 0.9, "disjoint-ish inputs -> Jaccard < 0.9, got %f", j);
     CHECK(j >= 0.0 && j <= 1.0, "Jaccard estimate must be in [0,1], got %f", j);
+
+    /* The hash itself is pinned: (kmer * salt), then h ^= h >> 29, bottom value per salt. */
+    int same = 1;
+    for (int h = 0; h < m; h++) {
+        uint64_t lo = ~0ULL;
+        for (size_t z = 0; z < na; z++) { uint64_t x = ka[z] * salts[h]; x ^= x >> 29; if (x < lo) lo = x; }
+        if (ska[h] != lo) same = 0;
+    }
+    CHECK(same, "a sketch with no all-A k-mer is the plain multiply-shift bottom value");
+}
+
+/* The all-A k-mer has canonical code 0, and a multiply leaves 0 at 0 under every salt: the
+ * smallest hash there is, in every slot. Two unrelated genomes that each hold a run of k A
+ * (or k T, the same canonical k-mer) then shared a whole sketch. */
+static void test_minhash_all_a_kmer(void) {
+    init_lut();
+    enum { M = 64, K = 7 };
+    uint64_t salts[M], s = 0x123456789ABCDEFULL;
+    for (int i = 0; i < M; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; salts[i] = s | 1ULL; }
+
+    uint64_t ka[256], kb[256], ska[M], skb[M];
+    size_t na = kmers_of("GCATCGGATCCGTACGAAAAAAAGCTTGCATGCCTGCAGGTC", K, ka, 256);
+    size_t nb = kmers_of("CTGACCTGGTTTTTTTCGCGTATAGCGGCTCTAAGTCCGACT", K, kb, 256);
+    CHECK(na > 1 && ka[0] == 0, "a run of k A is the k-mer with code 0");
+    CHECK(nb > 1 && kb[0] == 0, "a run of k T is the same canonical k-mer");
+    minhash_from_kmers(ka, na, M, salts, ska);
+    minhash_from_kmers(kb, nb, M, salts, skb);
+    int zeros = 0;
+    for (int h = 0; h < M; h++) if (ska[h] == 0 || skb[h] == 0) zeros++;
+    CHECK(zeros == 0, "the all-A k-mer must not be the bottom value of every hash (%d slots are 0)", zeros);
+    double j = jaccard(ska, skb, M);
+    CHECK(j < 0.5, "two unrelated sequences sharing only a poly-A run -> Jaccard < 0.5, got %f", j);
+
+    /* It still counts as one shared k-mer: a set that holds it is not the set without it. */
+    uint64_t skc[M];
+    minhash_from_kmers(ka + 1, na - 1, M, salts, skc);
+    int moved = 0;
+    for (int h = 0; h < M; h++) { if (ska[h] != skc[h]) moved++; CHECK(ska[h] <= skc[h], "a superset's bottom value is no larger"); }
+    CHECK(moved < M, "the all-A k-mer wins some slots at most, not all (%d of %d)", moved, M);
 }
 
 /* ================= binomial-ish sanity: warmup outlier math is elsewhere ================= */
@@ -223,6 +262,7 @@ int main(void) {
     test_month_bucket();
     test_cms();
     test_minhash_jaccard();
+    test_minhash_all_a_kmer();
     test_pset_band_index_grows();
     test_dedup_set();
     test_month_switch();

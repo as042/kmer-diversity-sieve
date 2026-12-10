@@ -75,6 +75,9 @@ def canonical_kmer_hashes(seq_bytes, k, salts):
     if not kmers:
         return None
     allk = np.concatenate(kmers)
+    # The all-A k-mer's code is 0, which a multiply leaves at 0 under every salt: it would be
+    # the bottom value of every hash. It is hashed as all ones, a code no canonical k-mer has.
+    allk[allk == 0] = MASK64
     # m independent multiply-shift hashes; bottom value each = MinHash
     for hi, salt in enumerate(salts):
         h = (allk * salt) & MASK64
