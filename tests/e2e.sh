@@ -162,9 +162,11 @@ PY
   || bad "by header: expected the shared header twice"
 [ "$(grep -c '^>shared name$' "$WORK/byrec.fasta")" = 1 ] && [ "$(grep -c '^>' "$WORK/byrec.fasta")" = 2 ] \
   && ok "by record: only the promoted record is emitted" || bad "by record: wrong records emitted"
-[ "$(grep -c "^>long|x\{300\}$" "$WORK/byrec.fasta")" = 1 ] \
+# A fixed string, not x\{300\}: BSD grep (macOS) refuses a repetition count above 255
+long_hdr=">long|$(head -c 300 /dev/zero | tr '\0' x)"
+[ "$(grep -cxF "$long_hdr" "$WORK/byrec.fasta")" = 1 ] \
   && ok "by record: a 305-character header survives whole" || bad "by record: the long header was cut"
-[ "$(grep -c "^>long|x\{300\}$" "$WORK/byhdr.rank0.fasta")" = 0 ] \
+[ "$(grep -cxF "$long_hdr" "$WORK/byhdr.rank0.fasta")" = 0 ] \
   && ok "by header: the same header is cut at 255 (the old behaviour)" || bad "by header: long header not cut?"
 [ "$(grep -c '^>' "$WORK/byrec_t.fasta")" = 2 ] \
   && ok "threads(2) by record emits the same two records" || bad "threads by record emitted $(grep -c '^>' "$WORK/byrec_t.fasta")"
